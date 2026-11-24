@@ -2306,3 +2306,30 @@ fn copy_mode_repeat_during_projection_gap_stays_active() {
         );
     }
 }
+
+#[test]
+fn goto_search_binding_opens_navigator_with_search_focused() {
+    let config: Config = toml::from_str("[keys]\ngoto_search = \"cmd+k\"\n").unwrap();
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
+    state.set_snapshot(Box::new(snapshot()));
+    state.set_pane_surface(surface());
+
+    state.handle_raw_events(vec![RawInputEvent::Key(crate::input::TerminalKey::new(
+        KeyCode::Char('k'),
+        KeyModifiers::SUPER,
+    ))]);
+    let Some(ClientShellOverlay::Navigator(navigator)) = state.overlay.as_ref() else {
+        panic!("cmd+k should open the session navigator");
+    };
+    assert!(navigator.search_focused);
+
+    state.handle_raw_events(vec![RawInputEvent::Key(crate::input::TerminalKey::new(
+        KeyCode::Char('b'),
+        KeyModifiers::empty(),
+    ))]);
+    let Some(ClientShellOverlay::Navigator(navigator)) = state.overlay.as_ref() else {
+        panic!("typing should keep the navigator open");
+    };
+    assert_eq!(navigator.query.as_str(), "b");
+    assert!(navigator.filter.is_none());
+}
