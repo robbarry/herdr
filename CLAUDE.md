@@ -4,9 +4,11 @@ Upstream architecture, coding conventions, testing rules and contribution guardr
 
 This repository (`robbarry/herdr`) maintains our fleet's local patches on the `local` branch on top of `upstream/master`. Never push fork commits or unrequested implementation PRs to `herdrdev/herdr`.
 
-## Omnibus issue and PR workflow
+## Omnibus issue and PR workflow (`/land`)
 
 Bundle multi-piece changes through one omnibus branch and one landing PR into `local` so we avoid repeated fleet builds and server handoffs.
+
+This fork ships [.claude/ship.toml](.claude/ship.toml) so the **`/land`** skill works natively here: invoke `/land #<issue>` (for a leaf issue or an omnibus parent with native GitHub sub-issues) and it reads `base_branch = "local"`, the Herdr-safe `test_cmd`, globs and fork guardrails automatically.
 
 ### When to use it
 - Use the omnibus pattern for any cluster of 3+ related fixes or features, especially anything requiring a fleet build, signing or live handoff/restart.

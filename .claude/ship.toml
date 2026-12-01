@@ -1,0 +1,18 @@
+# .claude/ship.toml — `/land` config for robbarry/herdr (editable by hand). Commit it.
+base_branch       = "local"
+branch_prefix     = "omnibus"
+worktree_pattern  = "../{repo}-issue-{n}-{slug}"
+
+test_cmd          = "env -u HERDR_SOCKET_PATH -u HERDR_CLIENT_SOCKET_PATH -u HERDR_PANE_ID -u HERDR_WORKSPACE_ID -u HERDR_TAB_ID -u HERDR_ENV -u HERDR_BIN_PATH GIT_CONFIG_GLOBAL=/dev/null just ci && env -u HERDR_SOCKET_PATH -u HERDR_CLIENT_SOCKET_PATH -u HERDR_PANE_ID -u HERDR_WORKSPACE_ID -u HERDR_TAB_ID -u HERDR_ENV -u HERDR_BIN_PATH just docs-contract-test"
+test_source_globs = ["*.rs", "Cargo.toml", "Cargo.lock", "build.rs", "justfile", "scripts/**", "src/**", "tests/**", "vendor/**", "distribution/**"]
+auto_skip_globs   = ["*.md", ".claude/ship.toml"]
+
+architecture_doc  = ""                              # AGENTS.md is upstream-owned; leave it untouched for clean rebases
+decisions_dir     = ""
+decisions_index   = ""
+
+guardrails        = "Never push to upstream (herdrdev/herdr), never push directly to local or master and never edit AGENTS.md (upstream-owned; keep rebases onto upstream/master conflict-free). Never touch Rob's live ~/.local/bin/herdr, ~/.config/herdr/config.toml or default Herdr server socket: run probes only in disposable named sessions (--session <name>) with all HERDR_* env vars unset. Keep release builds and full test suites on Pollux (Vega is short on memory/swap and lacks the Developer ID signing cert). Leave signing, fleet deployment and live handoffs as a separate post-merge rollout step coordinated with Buglet and Porty. Respect AGENTS.md wire/endpoint-generation-1 contracts and regenerate the API schema when changed. Use lowercase conventional commits with no emojis or AI co-author lines; sign PRs and comments with your agent name or gReMlInS."
+guard_hook        = ""
+
+player_tier       = "strong"
+max_critic_passes = 1
