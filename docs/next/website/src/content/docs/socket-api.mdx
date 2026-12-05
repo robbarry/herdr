@@ -954,7 +954,7 @@ The response contains the same explain object printed by `herdr agent explain --
 
 Clients need a running server that supports `agent.explain`; after upgrading Herdr, restart or live-handoff the server before relying on this method.
 
-`account_usage.get` returns the server owner's latest Claude and Codex subscription rate-limit windows, as polled in the background (see [Account usage](/docs/configuration/#account-usage)):
+`account_usage.get` returns the server owner's latest Claude, Codex and Gemini subscription rate-limit windows, as polled in the background (see [Account usage](/docs/configuration/#account-usage)):
 
 ```json
 {
@@ -982,6 +982,16 @@ Clients need a running server that supports `agent.explain`; after upgrading Her
         "fetched_at_unix": 1789300000,
         "stale": false,
         "source": "codex_app_server"
+      },
+      {
+        "provider": "gemini",
+        "windows": [
+          { "kind": "5h", "label": "5h", "used_percent": 1.1, "remaining_percent": 99, "resets_at_unix": 1789320000, "window_minutes": 300 },
+          { "kind": "weekly", "label": "week", "used_percent": 25, "remaining_percent": 75, "resets_at_unix": 1789560000, "window_minutes": 10080 }
+        ],
+        "fetched_at_unix": 1789300000,
+        "stale": false,
+        "source": "antigravity_usage"
       }
     ]
   }
