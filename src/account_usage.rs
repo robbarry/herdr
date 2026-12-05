@@ -8,6 +8,8 @@
 //!   Code OAuth token (credentials file first, macOS Keychain fallback).
 //! - Codex: `codex app-server` JSON-RPC `account/rateLimits/read`; the CLI
 //!   authenticates from its own stored login and no task is run.
+//! - Gemini: `agy usage --json`, the Antigravity CLI's quota report for its
+//!   signed-in account. Only the "Gemini Models" group is read.
 //!
 //! The poller never makes a model call, never logs or persists a token, and a
 //! failed poll keeps the last reading marked stale rather than surfacing an
@@ -30,6 +32,9 @@ const CLAUDE_BETA_HEADER: &str = "oauth-2025-04-20";
 const CLAUDE_SOURCE: &str = "claude_oauth_usage";
 const CODEX_SOURCE: &str = "codex_app_server";
 const CODEX_TIMEOUT: Duration = Duration::from_secs(90);
+const GEMINI_SOURCE: &str = "antigravity_usage";
+const GEMINI_GROUP: &str = "Gemini Models";
+const GEMINI_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_RESPONSE_BYTES: usize = 1 << 20;
 const RETRY_AFTER_MAX: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -38,11 +43,12 @@ const RETRY_AFTER_MAX: Duration = Duration::from_secs(24 * 60 * 60);
 pub enum AccountUsageProvider {
     Claude,
     Codex,
+    Gemini,
     Bedrock,
 }
 
 impl AccountUsageProvider {
-    pub const ALL: [Self; 3] = [Self::Claude, Self::Codex, Self::Bedrock];
+    pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Gemini, Self::Bedrock];
 
     pub fn poll_interval(self) -> Duration {
         match self {
@@ -55,6 +61,7 @@ impl AccountUsageProvider {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Gemini => "gemini",
             Self::Bedrock => "bedrock",
         }
     }
@@ -64,7 +71,8 @@ impl AccountUsageProvider {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AccountUsageWindow {
     /// Provider window kind: Claude `session`, `weekly_all`, `weekly_scoped`;
-    /// Codex `primary`, `secondary`. Unknown kinds are kept verbatim.
+    /// Codex `primary`, `secondary`; Gemini `5h`, `weekly`. Unknown kinds are
+    /// kept verbatim.
     pub kind: String,
     /// Model family a scoped window applies to (Claude `weekly_scoped`).
     pub scope_model: Option<String>,
@@ -195,6 +203,7 @@ pub async fn fetch(
     match provider {
         AccountUsageProvider::Claude => fetch_claude(now_unix).await,
         AccountUsageProvider::Codex => fetch_codex(now_unix).await,
+        AccountUsageProvider::Gemini => fetch_gemini(now_unix).await,
         AccountUsageProvider::Bedrock => {
             crate::bedrock_usage::fetch(bedrock_commands, now_unix).await
         }
@@ -718,11 +727,263 @@ where
     wait_for(stdout, 2, &mut total_read).await
 }
 
+// --- Gemini -----------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct AgyUsageOutput {
+    status: Option<String>,
+    command: Option<AgyUsageCommand>,
+}
+
+#[derive(Deserialize)]
+struct AgyUsageCommand {
+    data: Option<AgyUsageData>,
+}
+
+#[derive(Deserialize)]
+struct AgyUsageData {
+    #[serde(default)]
+    groups: Vec<AgyUsageGroup>,
+}
+
+#[derive(Deserialize)]
+struct AgyUsageGroup {
+    name: Option<String>,
+    #[serde(default)]
+    buckets: Vec<AgyUsageBucket>,
+}
+
+/// agy reports what is left, not what is used, and marks a bucket that has
+/// never been touched with a reset time at the Unix epoch.
+#[derive(Deserialize)]
+struct AgyUsageBucket {
+    window: Option<String>,
+    remaining_fraction: Option<f64>,
+    reset_time: Option<String>,
+}
+
+fn agy_window_minutes(window: &str) -> Option<u32> {
+    match window {
+        "5h" => Some(5 * 60),
+        "weekly" => Some(7 * 24 * 60),
+        _ => None,
+    }
+}
+
+pub fn parse_agy_usage(body: &[u8], now_unix: u64) -> Result<AccountUsageMeter, String> {
+    let parsed: AgyUsageOutput =
+        serde_json::from_slice(body).map_err(|err| format!("invalid agy usage output: {err}"))?;
+    match parsed.status.as_deref() {
+        None | Some("SUCCESS") => {}
+        Some(status) => return Err(format!("agy usage reported status {status}")),
+    }
+    let group = parsed
+        .command
+        .and_then(|command| command.data)
+        .into_iter()
+        .flat_map(|data| data.groups)
+        .find(|group| group.name.as_deref().map(str::trim) == Some(GEMINI_GROUP))
+        .ok_or_else(|| format!("agy usage carried no {GEMINI_GROUP} group"))?;
+    let mut windows = group
+        .buckets
+        .into_iter()
+        .filter_map(|bucket| {
+            let kind = bucket.window?.trim().to_owned();
+            let remaining = bucket
+                .remaining_fraction
+                .filter(|value| value.is_finite())?;
+            Some(AccountUsageWindow {
+                window_minutes: agy_window_minutes(&kind),
+                kind,
+                scope_model: None,
+                used_percent: ((1.0 - remaining) * 100.0).clamp(0.0, 100.0),
+                resets_at_unix: bucket
+                    .reset_time
+                    .as_deref()
+                    .and_then(parse_rfc3339_unix)
+                    .filter(|reset| *reset > 0),
+                severity: None,
+                active: None,
+            })
+        })
+        .collect::<Vec<_>>();
+    if windows.is_empty() {
+        return Err(format!("agy usage {GEMINI_GROUP} group carried no windows"));
+    }
+    windows.sort_by_key(|window| window.window_minutes.unwrap_or(u32::MAX));
+    Ok(AccountUsageMeter {
+        provider: AccountUsageProvider::Gemini,
+        plan_type: None,
+        windows,
+        budget: None,
+        fetched_at_unix: now_unix,
+        source: GEMINI_SOURCE,
+    })
+}
+
+/// Classifies a failed `agy usage` run without passing its output on: a
+/// signed-out CLI or one too old to have the command cannot be read here.
+fn agy_usage_exit_error(stderr: &[u8]) -> FetchError {
+    let stderr = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    if stderr.contains("sign in") {
+        FetchError::Unavailable("agy is signed out".into())
+    } else if stderr.contains("unexpected argument") {
+        FetchError::Unavailable("agy has no usage command".into())
+    } else {
+        FetchError::Failed("agy usage exited with an error".into())
+    }
+}
+
+/// Starts `agy usage --json`, falling back to `~/.local/bin/agy` for servers
+/// started with a minimal `PATH`.
+fn spawn_agy_usage() -> Result<tokio::process::Child, FetchError> {
+    let home_agy =
+        std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".local/bin/agy"));
+    let candidates = std::iter::once(std::ffi::OsString::from("agy"))
+        .chain(home_agy.map(std::path::PathBuf::into_os_string));
+    for program in candidates {
+        let mut command =
+            tokio::process::Command::from(crate::noninteractive_process::command(&program));
+        command
+            .args(["usage", "--json"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(FetchError::Failed(format!("agy failed to start: {err}"))),
+        }
+    }
+    Err(FetchError::Unavailable("agy is not installed".into()))
+}
+
+async fn fetch_gemini(now_unix: u64) -> Result<AccountUsageMeter, FetchError> {
+    use tokio::io::AsyncReadExt;
+
+    let mut child = spawn_agy_usage()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| FetchError::Failed("agy usage stdout unavailable".into()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| FetchError::Failed("agy usage stderr unavailable".into()))?;
+    let run = async {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut stdout = stdout.take(MAX_RESPONSE_BYTES as u64 + 1);
+        let mut stderr = stderr.take(64 * 1024);
+        let (read_out, _) =
+            tokio::join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err));
+        read_out.map_err(|_| FetchError::Failed("could not read agy usage output".into()))?;
+        let status = child
+            .wait()
+            .await
+            .map_err(|err| FetchError::Failed(format!("agy usage failed: {err}")))?;
+        Ok::<_, FetchError>((status, out, err))
+    };
+    let (status, stdout, stderr) = tokio::time::timeout(GEMINI_TIMEOUT, run)
+        .await
+        .map_err(|_| FetchError::Failed("agy usage timed out".into()))??;
+    if !status.success() {
+        return Err(agy_usage_exit_error(&stderr));
+    }
+    if stdout.len() > MAX_RESPONSE_BYTES {
+        return Err(FetchError::Failed(
+            "agy usage output exceeded size limit".into(),
+        ));
+    }
+    parse_agy_usage(&stdout, now_unix).map_err(FetchError::Failed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const NOW: u64 = 1_757_800_000;
+
+    const AGY_USAGE: &[u8] = br#"{"conversation_id":"","status":"SUCCESS","response":"Gemini Models\tWeekly Limit Remaining\t75%\t2026-12-08T12:06:38Z\n","duration_seconds":0,"num_turns":0,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0},"command":{"name":"usage","data":{"description":"Within each group, models share a weekly limit and a 5-hour limit.","groups":[{"name":"Gemini Models","description":"Models within this group: Gemini 4 Neon","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.7496500015258789,"reset_time":"2026-12-08T12:06:38Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.9885688424110413,"reset_time":"2026-12-05T16:00:02Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":0.1,"reset_time":"2026-12-08T12:06:38Z"},{"id":"3p-5h","window":"5h","remaining_fraction":0.2,"reset_time":"2026-12-05T16:00:02Z"}]}]}}}"#;
+
+    #[test]
+    fn agy_usage_maps_only_the_gemini_group() {
+        let meter = parse_agy_usage(AGY_USAGE, NOW).unwrap();
+        assert_eq!(meter.provider, AccountUsageProvider::Gemini);
+        assert_eq!(meter.source, GEMINI_SOURCE);
+        assert_eq!(meter.fetched_at_unix, NOW);
+        assert_eq!(meter.plan_type, None);
+        assert_eq!(meter.windows.len(), 2);
+        let five_hour = &meter.windows[0];
+        assert_eq!(five_hour.kind, "5h");
+        assert_eq!(five_hour.window_minutes, Some(300));
+        assert_eq!(five_hour.resets_at_unix, Some(1_796_486_402));
+        assert!((five_hour.used_percent - 1.143_115_758).abs() < 1e-6);
+        assert_eq!(window_label(five_hour), "5h");
+        let weekly = &meter.windows[1];
+        assert_eq!(weekly.kind, "weekly");
+        assert_eq!(weekly.window_minutes, Some(10_080));
+        assert_eq!(weekly.resets_at_unix, Some(1_796_731_598));
+        assert_eq!(remaining_percent(weekly.used_percent), 75);
+        assert_eq!(window_label(weekly), "week");
+    }
+
+    #[test]
+    fn agy_usage_keeps_an_untouched_bucket_as_a_real_zero() {
+        let body = br#"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[
+            {"window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"},
+            {"window":"weekly","remaining_fraction":0,"reset_time":"2026-12-08T12:06:38Z"}
+        ]}]}}}"#;
+        let meter = parse_agy_usage(body, NOW).unwrap();
+        assert_eq!(meter.windows[0].used_percent, 0.0);
+        assert_eq!(meter.windows[0].resets_at_unix, None);
+        assert_eq!(meter.windows[1].used_percent, 100.0);
+        assert_eq!(remaining_percent(meter.windows[1].used_percent), 0);
+    }
+
+    #[test]
+    fn agy_usage_drops_buckets_without_a_number() {
+        let body = br#"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[
+            {"window":"5h","reset_time":"2026-12-05T16:00:02Z"},
+            {"window":"weekly","remaining_fraction":0.5}
+        ]}]}}}"#;
+        let meter = parse_agy_usage(body, NOW).unwrap();
+        assert_eq!(meter.windows.len(), 1);
+        assert_eq!(meter.windows[0].kind, "weekly");
+        assert_eq!(meter.windows[0].resets_at_unix, None);
+    }
+
+    #[test]
+    fn agy_usage_without_gemini_numbers_is_an_error() {
+        for body in [
+            &br#"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Claude and GPT models","buckets":[{"window":"5h","remaining_fraction":1}]}]}}}"#[..],
+            br#"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h"}]}]}}}"#,
+            br#"{"status":"ERROR","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":1}]}]}}}"#,
+            br#"{"status":"SUCCESS"}"#,
+            b"Error: Please sign in to view account usage.",
+        ] {
+            assert!(parse_agy_usage(body, NOW).is_err());
+        }
+    }
+
+    #[test]
+    fn agy_usage_exit_errors_never_carry_output() {
+        assert_eq!(
+            agy_usage_exit_error(
+                b"Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.\n"
+            ),
+            FetchError::Unavailable("agy is signed out".into())
+        );
+        assert_eq!(
+            agy_usage_exit_error(b"Error: unexpected argument \"usage\".\n"),
+            FetchError::Unavailable("agy has no usage command".into())
+        );
+        assert_eq!(
+            agy_usage_exit_error(b"secret-looking detail"),
+            FetchError::Failed("agy usage exited with an error".into())
+        );
+    }
 
     #[test]
     fn claude_limits_shape_maps_every_window() {

@@ -6653,6 +6653,7 @@
           "enum": [
             "claude",
             "codex",
+            "gemini",
             "bedrock"
           ],
           "type": "string"
