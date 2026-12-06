@@ -16,7 +16,6 @@ mod agent_resume;
 mod agent_view_eval;
 mod api;
 mod app;
-mod bedrock_usage;
 mod build_info;
 mod checksum;
 mod cli;
@@ -135,11 +134,10 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # manifest_check = true
 
 [account_usage]
-# Poll your own Claude and Codex subscription usage in the background and show
-# the remaining capacity per rate-limit window in the sidebar. Claude is read
-# through the Claude Code login on this machine; Codex through `codex app-server`.
-# No model calls are made and no tokens are logged or stored.
+# Read account usage and spend caps from Memento Mori's read-only HTTP API
+# (`GET /v1/usage`) and show each window in the sidebar footer.
 # enabled = true
+# api_url = "https://vega.taildef9.ts.net:7485/v1/usage"
 
 [keys]
 # Prefix key to enter prefix mode (default: "ctrl+b")

@@ -954,52 +954,6 @@ The response contains the same explain object printed by `herdr agent explain --
 
 Clients need a running server that supports `agent.explain`; after upgrading Herdr, restart or live-handoff the server before relying on this method.
 
-`account_usage.get` returns the server owner's latest Claude, Codex and Gemini subscription rate-limit windows, as polled in the background (see [Account usage](/docs/configuration/#account-usage)):
-
-```json
-{
-  "id": "req_3",
-  "result": {
-    "type": "account_usage",
-    "enabled": true,
-    "meters": [
-      {
-        "provider": "claude",
-        "windows": [
-          { "kind": "session", "label": "5h", "used_percent": 38, "remaining_percent": 62, "resets_at_unix": 1789345199, "window_minutes": 300, "severity": "normal", "active": true },
-          { "kind": "weekly_scoped", "label": "fable", "scope_model": "Fable", "used_percent": 2, "remaining_percent": 98, "resets_at_unix": 1789905599, "window_minutes": 10080, "severity": "normal" }
-        ],
-        "fetched_at_unix": 1789300000,
-        "stale": false,
-        "source": "claude_oauth_usage"
-      },
-      {
-        "provider": "codex",
-        "plan_type": "pro",
-        "windows": [
-          { "kind": "primary", "label": "week", "used_percent": 18, "remaining_percent": 82, "resets_at_unix": 1789810366, "window_minutes": 10080 }
-        ],
-        "fetched_at_unix": 1789300000,
-        "stale": false,
-        "source": "codex_app_server"
-      },
-      {
-        "provider": "gemini",
-        "windows": [
-          { "kind": "5h", "label": "5h", "used_percent": 1.1, "remaining_percent": 99, "resets_at_unix": 1789320000, "window_minutes": 300 },
-          { "kind": "weekly", "label": "week", "used_percent": 25, "remaining_percent": 75, "resets_at_unix": 1789560000, "window_minutes": 10080 }
-        ],
-        "fetched_at_unix": 1789300000,
-        "stale": false,
-        "source": "antigravity_usage"
-      }
-    ]
-  }
-}
-```
-
-`enabled` is false when polling is turned off in config. `meters` is empty until the first successful poll and omits providers that cannot be read on the server machine. `stale` is true when the reading is older than 15 minutes. `plan_type`, `scope_model`, `resets_at_unix`, `window_minutes`, `severity`, and `active` are omitted when the provider did not report them.
-
 Errors look like this:
 
 ```json

@@ -282,7 +282,7 @@ fn account_usage_projection(
                 .map(|b| protocol::ClientShellSpendingBudget {
                     keys: b.keys.iter().map(spending_key_projection).collect(),
                 }),
-            provider: meter.provider.label().to_owned(),
+            provider: meter.provider.clone(),
             plan_type: meter.plan_type.clone(),
             stale: meter.is_stale(now_unix),
             windows: meter
@@ -303,7 +303,7 @@ fn account_usage_projection(
 }
 
 fn spending_key_projection(
-    key: &crate::bedrock_usage::SpendingKey,
+    key: &crate::account_usage::SpendingKey,
 ) -> protocol::ClientShellSpendingKey {
     let cents = |value: f64| (value * 100.0).round() as u64;
     protocol::ClientShellSpendingKey {

@@ -337,26 +337,15 @@ Separators appear only between visible entries. Set `tab_bar_right_separator = "
 
 ### Account usage
 
-Herdr polls your own Claude, Codex and Gemini subscription usage in the background and shows each rate-limit window in a `usage` footer at the bottom of the sidebar: a bar filled with the share already used, a tick marking how far into the window you are, and the time until the window resets. The bar is green while usage trails the tick, yellow when it matches it (that rate reaches the limit right at the reset), and red when usage is ahead of the window or less than 10% remains. Readings older than 15 minutes render dimmed and marked `stale`.
+Herdr polls Memento Mori's read-only usage API (`GET /v1/usage`) in the background and shows each rate-limit window and spend cap in a `usage` footer at the bottom of the sidebar: a bar filled with the share already used, a tick marking how far into the window you are, and the time until reset. Readings flagged stale/unhealthy by the API or older than 15 minutes render dimmed and marked `stale`.
 
 ```toml
 [account_usage]
 enabled = true
-# Argv arrays, run without shell evaluation. An empty array turns that source off.
-bedrock_hub_command = ["bedrock-usage", "--json"]
-bedrock_cap_command = ["bedrock-cap", "status", "--json"]
+api_url = "https://vega.taildef9.ts.net:7485/v1/usage"
 ```
 
-Polling runs on the Herdr server every 4 minutes, backing off after failures. Claude is read through the Claude Code login on the server machine (the credentials file, then the macOS Keychain item) using the same usage endpoint Claude Code's `/usage` shows. Codex is read through `codex app-server`, which authenticates from its own stored login. Gemini is read through `agy usage --json` (the Antigravity CLI, found on `PATH` or at `~/.local/bin/agy`), which reports its signed-in account's five-hour and weekly limits for the Gemini Models group; the Claude and GPT group it also lists is ignored. A missing `agy`, one too old to have `usage`, or a signed-out one leaves Gemini off the panel. No model call is made, and no token is logged, stored, or passed on a command line. A provider that cannot be read on the server machine is simply absent from the panel. Set `enabled = false` to turn polling off; the panel then disappears. The same readings are available from `herdr api usage` and the `account_usage.get` socket method.
-
-Bedrock spend caps appear below the subscription meters, polled every **5 minutes** independently of the subscription meters. Herdr reads two sources and shows one bar per capped key, labeled with the beginning of the key's name:
-
-- `bedrock_hub_command` prints DJ's Bedrock Access Hub snapshot for the per-user DJ key. Its daily cap shows as `dj`, and a capped rolling window as `dj 7d` or `dj 28d`. The hub's suspended flag marks these bars denied.
-- `bedrock_cap_command` prints one JSON object per line, one per landing-zone cap (`cap`, `spend_usd`, `cap_usd`, `denied`, `as_of`). Each cap is a daily bar under its own name.
-
-Each bar fills with the share of its cap spent. Daily bars carry a tick for how far into the UTC day it is and use the same pace colors as the subscription meters; a denied key is red. The time until midnight UTC appears once on the `bedrock` header. Labels are cut to a third of the sidebar width, and every bar has the same width as the subscription bars. Dollar amounts remain available through `herdr api usage`. Nothing changes any cap or credential. When one source fails the other's bars still show; freshness uses the older source timestamp, so old upstream data stays marked stale even after a successful poll.
-
-Both commands must work in the server's environment, not just in an interactive shell. They are argv arrays and can use absolute paths, or `/usr/bin/env PATH=...` when the server lacks the interactive PATH. Do not put credentials in them; each CLI authenticates with its own configuration. A failed poll retains the previous reading and backs off; unavailable commands are not replaced with a zero balance.
+Polling runs on the Herdr server every 60 seconds, backing off up to 5 minutes after failures while keeping the last reading so it dims as stale rather than disappearing. Set `api_url = "http://127.0.0.1:7486/v1/usage"` on Vega to use the local loopback endpoint, or set `enabled = false` (or an empty `api_url`) to turn the footer off. Herdr never talks to upstream model providers, Keychain items or billing CLIs directly.
 
 ### Outer terminal window title
 

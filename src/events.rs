@@ -207,11 +207,11 @@ pub enum AppEvent {
         segment_index: usize,
         result: Result<Option<String>, String>,
     },
-    /// A background provider account usage poll finished.
+    /// A background sidebar account usage API poll finished.
     AccountUsageFetched {
         generation: u64,
-        provider: crate::account_usage::AccountUsageProvider,
-        result: Result<crate::account_usage::AccountUsageMeter, crate::account_usage::FetchError>,
+        result:
+            Result<Vec<crate::account_usage::AccountUsageMeter>, crate::account_usage::FetchError>,
     },
     /// A plugin action or event command finished.
     PluginCommandFinished {

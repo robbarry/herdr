@@ -1,80 +1,53 @@
-//! Provider account usage polling.
+//! Account usage sidebar feed client.
 //!
-//! Reads the server owner's own subscription rate-limit windows so clients can
-//! show how much capacity is left before a provider pauses their agents. Both
-//! sources return the same data each runtime already shows its user:
+//! Fetches pre-collected provider rate-limit windows and spend caps from
+//! Memento Mori's read-only HTTP API (`GET /v1/usage`) so Herdr can draw its
+//! sidebar footer without touching upstream provider APIs, Keychain items or
+//! CLI auth directly.
 //!
-//! - Claude: `GET https://api.anthropic.com/api/oauth/usage` with the Claude
-//!   Code OAuth token (credentials file first, macOS Keychain fallback).
-//! - Codex: `codex app-server` JSON-RPC `account/rateLimits/read`; the CLI
-//!   authenticates from its own stored login and no task is run.
-//! - Gemini: `agy usage --json`, the Antigravity CLI's quota report for its
-//!   signed-in account. Only the "Gemini Models" group is read.
-//!
-//! The poller never makes a model call, never logs or persists a token, and a
-//! failed poll keeps the last reading marked stale rather than surfacing an
-//! error to render. Both endpoints are unofficial, so parsing is tolerant.
+//! A failed poll keeps the last reading so the sidebar dims it as stale once
+//! it outlives the freshness window rather than flashing errors or blanking.
 
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-use time::format_description::well_known::Rfc3339;
+use serde::Deserialize;
 use time::OffsetDateTime;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const POLL_INTERVAL: Duration = Duration::from_secs(4 * 60);
-pub const INITIAL_DELAY: Duration = Duration::from_secs(15);
-pub const BACKOFF_MAX: Duration = Duration::from_secs(32 * 60);
+pub const DEFAULT_API_URL: &str = "https://vega.taildef9.ts.net:7485/v1/usage";
+pub const POLL_INTERVAL: Duration = Duration::from_secs(60);
+pub const INITIAL_DELAY: Duration = Duration::from_secs(3);
+pub const BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
 pub const STALE_AFTER: Duration = Duration::from_secs(15 * 60);
 
-const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
-const CLAUDE_BETA_HEADER: &str = "oauth-2025-04-20";
-const CLAUDE_SOURCE: &str = "claude_oauth_usage";
-const CODEX_SOURCE: &str = "codex_app_server";
-const CODEX_TIMEOUT: Duration = Duration::from_secs(90);
-const GEMINI_SOURCE: &str = "antigravity_usage";
-const GEMINI_GROUP: &str = "Gemini Models";
-const GEMINI_TIMEOUT: Duration = Duration::from_secs(60);
+const CONNECT_TIMEOUT_SECS: &str = "5";
+const FETCH_TIMEOUT_SECS: &str = "15";
 const MAX_RESPONSE_BYTES: usize = 1 << 20;
 const RETRY_AFTER_MAX: Duration = Duration::from_secs(24 * 60 * 60);
+const SUPPORTED_SCHEMA_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum AccountUsageProvider {
-    Claude,
-    Codex,
-    Gemini,
-    Bedrock,
+/// One capped spend key and window as reported by the usage API.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpendingKey {
+    pub label: String,
+    /// 1 is the UTC day; longer windows are rolling.
+    pub window_days: u16,
+    pub spent_usd: f64,
+    pub cap_usd: Option<f64>,
+    pub denied: bool,
 }
 
-impl AccountUsageProvider {
-    pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Gemini, Self::Bedrock];
-
-    pub fn poll_interval(self) -> Duration {
-        match self {
-            Self::Bedrock => crate::bedrock_usage::POLL_INTERVAL,
-            _ => POLL_INTERVAL,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-            Self::Gemini => "gemini",
-            Self::Bedrock => "bedrock",
-        }
-    }
+/// Spend-cap section for a provider meter (e.g. Bedrock or future cloud spend).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpendingBudget {
+    pub keys: Vec<SpendingKey>,
+    pub data_updated_at_unix: u64,
 }
 
-/// One rate-limit window as the provider reported it.
+/// One rate-limit window as reported by the usage API.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AccountUsageWindow {
-    /// Provider window kind: Claude `session`, `weekly_all`, `weekly_scoped`;
-    /// Codex `primary`, `secondary`; Gemini `5h`, `weekly`. Unknown kinds are
-    /// kept verbatim.
     pub kind: String,
-    /// Model family a scoped window applies to (Claude `weekly_scoped`).
+    pub label: Option<String>,
     pub scope_model: Option<String>,
     pub used_percent: f64,
     pub resets_at_unix: Option<u64>,
@@ -86,18 +59,19 @@ pub struct AccountUsageWindow {
 /// One provider account's usage reading.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AccountUsageMeter {
-    pub provider: AccountUsageProvider,
+    pub provider: String,
     pub plan_type: Option<String>,
     pub windows: Vec<AccountUsageWindow>,
-    pub budget: Option<crate::bedrock_usage::SpendingBudget>,
+    pub budget: Option<SpendingBudget>,
     pub fetched_at_unix: u64,
-    pub source: &'static str,
+    /// True when the upstream API already flagged this meter stale or unhealthy.
+    pub stale: bool,
 }
 
 impl AccountUsageMeter {
     pub fn is_stale(&self, now_unix: u64) -> bool {
-        // A future fetched_at is clock skew; it must read stale, not fresh.
-        self.fetched_at_unix > now_unix + 60
+        self.stale
+            || self.fetched_at_unix > now_unix + 60
             || now_unix.saturating_sub(self.fetched_at_unix) > STALE_AFTER.as_secs()
             || self.budget.as_ref().is_some_and(|b| {
                 b.data_updated_at_unix > now_unix + 60
@@ -109,11 +83,11 @@ impl AccountUsageMeter {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FetchError {
-    /// The provider cannot be polled on this machine (no credentials or binary).
+    /// Polling cannot run with this configuration or environment.
     Unavailable(String),
     /// A transient failure worth retrying with backoff.
     Failed(String),
-    /// The provider asked for a cooldown before the next request.
+    /// The API asked for a cooldown before the next request.
     RateLimited { retry_after: Option<Duration> },
 }
 
@@ -140,12 +114,21 @@ pub fn backoff_delay(failures: u32) -> Duration {
     if failures == 0 {
         return POLL_INTERVAL;
     }
-    let shift = failures.min(6);
+    let shift = failures.min(4);
     (POLL_INTERVAL * (1u32 << shift)).min(BACKOFF_MAX)
 }
 
-/// Short label for a window: `5h`, `week`, or the scoped model family.
+/// Short label for a window: prefers the API-provided label, otherwise falls
+/// back to scoped model family, canonical kind or window duration.
 pub fn window_label(window: &AccountUsageWindow) -> String {
+    if let Some(label) = window
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+    {
+        return label.to_owned();
+    }
     if let Some(scope) = window
         .scope_model
         .as_deref()
@@ -195,183 +178,173 @@ pub fn remaining_percent(used_percent: f64) -> u8 {
     (100.0 - used_percent).round().clamp(0.0, 100.0) as u8
 }
 
-pub async fn fetch(
-    provider: AccountUsageProvider,
-    now_unix: u64,
-    bedrock_commands: &crate::bedrock_usage::Commands,
-) -> Result<AccountUsageMeter, FetchError> {
-    match provider {
-        AccountUsageProvider::Claude => fetch_claude(now_unix).await,
-        AccountUsageProvider::Codex => fetch_codex(now_unix).await,
-        AccountUsageProvider::Gemini => fetch_gemini(now_unix).await,
-        AccountUsageProvider::Bedrock => {
-            crate::bedrock_usage::fetch(bedrock_commands, now_unix).await
-        }
-    }
-}
-
-// --- Claude -----------------------------------------------------------------
-
 #[derive(Deserialize)]
-struct ClaudeUsageResponse {
-    five_hour: Option<ClaudeUsageTopLevelWindow>,
-    seven_day: Option<ClaudeUsageTopLevelWindow>,
+struct UsageApiResponse {
+    schema_version: Option<u32>,
+    generated_at_unix: Option<u64>,
     #[serde(default)]
-    limits: Vec<ClaudeUsageLimit>,
+    meters: Vec<UsageApiMeter>,
 }
 
 #[derive(Deserialize)]
-struct ClaudeUsageTopLevelWindow {
+struct UsageApiMeter {
+    provider: Option<String>,
+    plan_type: Option<String>,
+    fetched_at_unix: Option<u64>,
     #[serde(default)]
-    utilization: f64,
-    resets_at: Option<String>,
+    stale: bool,
+    status: Option<String>,
+    #[serde(default)]
+    windows: Vec<UsageApiWindow>,
+    budget: Option<UsageApiBudget>,
 }
 
 #[derive(Deserialize)]
-struct ClaudeUsageLimit {
+struct UsageApiWindow {
     #[serde(default)]
     kind: String,
-    #[serde(default)]
-    percent: f64,
+    label: Option<String>,
+    scope_model: Option<String>,
+    used_percent: Option<f64>,
+    resets_at_unix: Option<u64>,
+    window_minutes: Option<u32>,
     severity: Option<String>,
-    resets_at: Option<String>,
-    is_active: Option<bool>,
-    scope: Option<ClaudeUsageScope>,
+    active: Option<bool>,
 }
 
 #[derive(Deserialize)]
-struct ClaudeUsageScope {
-    model: Option<ClaudeUsageScopeModel>,
+struct UsageApiBudget {
+    data_updated_at_unix: Option<u64>,
+    #[serde(default)]
+    keys: Vec<UsageApiSpendingKey>,
 }
 
 #[derive(Deserialize)]
-struct ClaudeUsageScopeModel {
-    display_name: Option<String>,
+struct UsageApiSpendingKey {
+    label: Option<String>,
+    window_days: Option<u16>,
+    spent_usd: Option<f64>,
+    cap_usd: Option<f64>,
+    #[serde(default)]
+    denied: bool,
 }
 
-pub fn parse_claude_usage(body: &[u8], now_unix: u64) -> Result<AccountUsageMeter, String> {
-    let parsed: ClaudeUsageResponse =
-        serde_json::from_slice(body).map_err(|err| format!("invalid usage JSON: {err}"))?;
-    let mut windows = Vec::new();
-    if parsed.limits.is_empty() {
-        if let Some(window) = parsed.five_hour {
-            windows.push(AccountUsageWindow {
-                kind: "session".into(),
-                scope_model: None,
-                used_percent: window.utilization,
-                resets_at_unix: window.resets_at.as_deref().and_then(parse_rfc3339_unix),
-                window_minutes: Some(300),
-                severity: None,
-                active: None,
-            });
-        }
-        if let Some(window) = parsed.seven_day {
-            windows.push(AccountUsageWindow {
-                kind: "weekly_all".into(),
-                scope_model: None,
-                used_percent: window.utilization,
-                resets_at_unix: window.resets_at.as_deref().and_then(parse_rfc3339_unix),
-                window_minutes: Some(7 * 24 * 60),
-                severity: None,
-                active: None,
-            });
-        }
-    } else {
-        for limit in parsed.limits {
-            let kind = limit.kind.trim().to_owned();
-            if kind.is_empty() {
-                continue;
+fn valid_amount(n: f64) -> bool {
+    n.is_finite() && (0.0..=(u64::MAX / 100) as f64).contains(&n)
+}
+
+fn non_empty_trimmed(value: Option<String>) -> Option<String> {
+    value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+/// Parses Memento Mori's `GET /v1/usage` JSON body into sidebar meters.
+pub fn parse_usage_api(body: &[u8], now_unix: u64) -> Result<Vec<AccountUsageMeter>, String> {
+    let parsed: UsageApiResponse =
+        serde_json::from_slice(body).map_err(|_| "invalid usage API JSON".to_owned())?;
+    if parsed.schema_version != Some(SUPPORTED_SCHEMA_VERSION) {
+        return Err(format!(
+            "unsupported usage API schema_version {:?}",
+            parsed.schema_version
+        ));
+    }
+    let fallback_fetched = parsed.generated_at_unix.unwrap_or(now_unix);
+    let mut meters = Vec::with_capacity(parsed.meters.len());
+    for meter in parsed.meters {
+        let Some(provider) = non_empty_trimmed(meter.provider) else {
+            continue;
+        };
+        let fetched_at_unix = meter.fetched_at_unix.unwrap_or(fallback_fetched);
+        let status_unhealthy = meter
+            .status
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|status| !status.is_empty() && status != "ok");
+        let stale = meter.stale || status_unhealthy;
+
+        let windows = meter
+            .windows
+            .into_iter()
+            .filter_map(|window| {
+                let used = window.used_percent.filter(|v| v.is_finite())?;
+                let kind = window.kind.trim().to_owned();
+                let label = non_empty_trimmed(window.label);
+                if kind.is_empty() && label.is_none() {
+                    return None;
+                }
+                Some(AccountUsageWindow {
+                    kind,
+                    label,
+                    scope_model: non_empty_trimmed(window.scope_model),
+                    used_percent: used.clamp(0.0, 100.0),
+                    resets_at_unix: window.resets_at_unix.filter(|ts| *ts > 0),
+                    window_minutes: window.window_minutes.filter(|m| *m > 0),
+                    severity: non_empty_trimmed(window.severity),
+                    active: window.active,
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let budget = meter.budget.and_then(|budget| {
+            let keys = budget
+                .keys
+                .into_iter()
+                .filter_map(|key| {
+                    let label = non_empty_trimmed(key.label)?;
+                    let window_days = key.window_days.filter(|d| *d > 0)?;
+                    let spent_usd = key.spent_usd.filter(|v| valid_amount(*v))?;
+                    let cap_usd = match key.cap_usd {
+                        Some(cap) if valid_amount(cap) => Some(cap),
+                        Some(_) => return None,
+                        None => None,
+                    };
+                    Some(SpendingKey {
+                        label,
+                        window_days,
+                        spent_usd,
+                        cap_usd,
+                        denied: key.denied,
+                    })
+                })
+                .collect::<Vec<_>>();
+            if keys.is_empty() {
+                return None;
             }
-            let window_minutes = match kind.as_str() {
-                "session" => Some(300),
-                "weekly_all" | "weekly_scoped" => Some(7 * 24 * 60),
-                _ => None,
-            };
-            windows.push(AccountUsageWindow {
-                scope_model: limit
-                    .scope
-                    .and_then(|scope| scope.model)
-                    .and_then(|model| model.display_name)
-                    .map(|name| name.trim().to_owned())
-                    .filter(|name| !name.is_empty()),
-                used_percent: limit.percent,
-                resets_at_unix: limit.resets_at.as_deref().and_then(parse_rfc3339_unix),
-                window_minutes,
-                severity: limit
-                    .severity
-                    .map(|severity| severity.trim().to_owned())
-                    .filter(|severity| !severity.is_empty()),
-                active: limit.is_active,
-                kind,
-            });
+            Some(SpendingBudget {
+                keys,
+                data_updated_at_unix: budget.data_updated_at_unix.unwrap_or(fetched_at_unix),
+            })
+        });
+
+        if windows.is_empty() && budget.is_none() {
+            continue;
         }
+        meters.push(AccountUsageMeter {
+            provider,
+            plan_type: non_empty_trimmed(meter.plan_type),
+            windows,
+            budget,
+            fetched_at_unix,
+            stale,
+        });
     }
-    if windows.is_empty() {
-        return Err("usage response carried no windows".into());
-    }
-    Ok(AccountUsageMeter {
-        provider: AccountUsageProvider::Claude,
-        budget: None,
-        plan_type: None,
-        windows,
-        fetched_at_unix: now_unix,
-        source: CLAUDE_SOURCE,
-    })
+    Ok(meters)
 }
 
-fn parse_rfc3339_unix(value: &str) -> Option<u64> {
-    let value = value.trim();
-    if value.is_empty() {
-        return None;
+fn validate_api_url(api_url: &str) -> Result<&str, FetchError> {
+    let trimmed = api_url.trim();
+    if trimmed.is_empty() {
+        return Err(FetchError::Unavailable(
+            "account usage api_url is empty".into(),
+        ));
     }
-    let parsed = OffsetDateTime::parse(value, &Rfc3339).ok()?;
-    u64::try_from(parsed.unix_timestamp()).ok()
-}
-
-fn claude_token_from_credentials_json(raw: &[u8]) -> Option<String> {
-    #[derive(Deserialize)]
-    struct Credentials {
-        #[serde(rename = "claudeAiOauth")]
-        claude_ai_oauth: Option<OauthCredentials>,
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(FetchError::Unavailable(
+            "account usage api_url must be a valid http(s) URL".into(),
+        ));
     }
-    #[derive(Deserialize)]
-    struct OauthCredentials {
-        #[serde(rename = "accessToken")]
-        access_token: Option<String>,
-    }
-    let parsed: Credentials = serde_json::from_slice(raw).ok()?;
-    let token = parsed.claude_ai_oauth?.access_token?;
-    let token = token.trim();
-    // The token is written into a curl config line; anything that could break
-    // out of that quoted value is not a token we want to send.
-    (!token.is_empty()
-        && token
-            .chars()
-            .all(|c| c.is_ascii_graphic() && c != '"' && c != '\\'))
-    .then(|| token.to_owned())
-}
-
-/// Resolves the Claude Code OAuth token: the credentials file first, then the
-/// macOS Keychain item Claude Code writes. The token stays in memory only.
-async fn claude_oauth_token() -> Result<String, FetchError> {
-    if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
-        let path = std::path::PathBuf::from(home)
-            .join(".claude")
-            .join(".credentials.json");
-        if let Ok(raw) = std::fs::read(&path) {
-            if let Some(token) = claude_token_from_credentials_json(&raw) {
-                return Ok(token);
-            }
-        }
-    }
-    let keychain = tokio::task::spawn_blocking(crate::platform::claude_code_keychain_credentials)
-        .await
-        .ok()
-        .flatten();
-    keychain
-        .as_deref()
-        .and_then(claude_token_from_credentials_json)
-        .ok_or_else(|| FetchError::Unavailable("no Claude Code OAuth credentials found".into()))
+    Ok(trimmed)
 }
 
 struct HttpResponse {
@@ -432,46 +405,33 @@ fn parse_retry_after(value: &str, now: OffsetDateTime) -> Option<Duration> {
         .then(|| Duration::from_secs(delay.whole_seconds().max(0) as u64))
 }
 
-async fn fetch_claude(now_unix: u64) -> Result<AccountUsageMeter, FetchError> {
-    let token = claude_oauth_token().await?;
+pub async fn fetch(api_url: &str, now_unix: u64) -> Result<Vec<AccountUsageMeter>, FetchError> {
+    let url = validate_api_url(api_url)?;
     let mut command = tokio::process::Command::from(crate::noninteractive_process::curl_command());
     command
         .args([
             "-sS",
             "-i",
             "--connect-timeout",
-            "10",
+            CONNECT_TIMEOUT_SECS,
             "--max-time",
-            "20",
+            FETCH_TIMEOUT_SECS,
             "--max-filesize",
             &MAX_RESPONSE_BYTES.to_string(),
-            "--config",
-            "-",
-            CLAUDE_USAGE_URL,
+            "--",
+            url,
         ])
-        .stdin(std::process::Stdio::piped())
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    let mut child = command.spawn().map_err(|err| {
+    let child = command.spawn().map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             FetchError::Unavailable("curl is not installed".into())
         } else {
             FetchError::Failed(format!("curl failed to start: {err}"))
         }
     })?;
-    // The token travels through curl's config on stdin so it never appears in
-    // the process argument list.
-    let config = format!(
-        "header = \"Authorization: Bearer {token}\"\nheader = \"anthropic-beta: {CLAUDE_BETA_HEADER}\"\n"
-    );
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(config.as_bytes())
-            .await
-            .map_err(|err| FetchError::Failed(format!("curl stdin: {err}")))?;
-        drop(stdin);
-    }
     let output = child
         .wait_with_output()
         .await
@@ -485,715 +445,241 @@ async fn fetch_claude(now_unix: u64) -> Result<AccountUsageMeter, FetchError> {
     let response = parse_http_response(&output.stdout, OffsetDateTime::now_utc())
         .map_err(FetchError::Failed)?;
     match response.status {
-        200 => parse_claude_usage(&response.body, now_unix).map_err(FetchError::Failed),
+        200 => parse_usage_api(&response.body, now_unix).map_err(FetchError::Failed),
         429 => Err(FetchError::RateLimited {
             retry_after: response.retry_after,
         }),
-        // The body is never included: on auth errors it can echo request context.
-        status => Err(FetchError::Failed(format!(
-            "usage endpoint status {status}"
-        ))),
+        status => Err(FetchError::Failed(format!("usage API status {status}"))),
     }
-}
-
-// --- Codex ------------------------------------------------------------------
-
-#[derive(Deserialize)]
-struct CodexRateLimitsResult {
-    #[serde(rename = "rateLimits")]
-    rate_limits: Option<CodexRateLimits>,
-}
-
-#[derive(Deserialize)]
-struct CodexRateLimits {
-    #[serde(rename = "planType")]
-    plan_type: Option<String>,
-    primary: Option<CodexRateLimitWindow>,
-    secondary: Option<CodexRateLimitWindow>,
-}
-
-/// Field shapes vary across Codex builds: the window length arrives as
-/// `windowDurationMins` (older builds used `windowMinutes`) and `resetsAt` is a
-/// Unix-epoch number on current builds and an RFC 3339 string on older ones.
-#[derive(Deserialize)]
-struct CodexRateLimitWindow {
-    #[serde(rename = "usedPercent")]
-    used_percent: Option<f64>,
-    #[serde(rename = "windowDurationMins")]
-    window_duration_mins: Option<u32>,
-    #[serde(rename = "windowMinutes")]
-    window_minutes: Option<u32>,
-    #[serde(rename = "resetsAt")]
-    resets_at: Option<serde_json::Value>,
-}
-
-impl CodexRateLimitWindow {
-    fn into_window(self, kind: &str) -> Option<AccountUsageWindow> {
-        let used_percent = self.used_percent?;
-        let resets_at_unix = match self.resets_at {
-            Some(serde_json::Value::Number(number)) => number
-                .as_f64()
-                .filter(|value| *value > 0.0)
-                .map(|value| value as u64),
-            Some(serde_json::Value::String(value)) => parse_rfc3339_unix(&value),
-            _ => None,
-        };
-        Some(AccountUsageWindow {
-            kind: kind.into(),
-            scope_model: None,
-            used_percent,
-            resets_at_unix,
-            window_minutes: self
-                .window_duration_mins
-                .or(self.window_minutes)
-                .filter(|minutes| *minutes > 0),
-            severity: None,
-            active: None,
-        })
-    }
-}
-
-pub fn parse_codex_rate_limits(
-    result: &serde_json::Value,
-    now_unix: u64,
-) -> Result<AccountUsageMeter, String> {
-    let parsed: CodexRateLimitsResult = serde_json::from_value(result.clone())
-        .map_err(|err| format!("invalid rate limits result: {err}"))?;
-    let limits = parsed
-        .rate_limits
-        .ok_or_else(|| "rate limits result carried no rateLimits".to_owned())?;
-    let windows = [
-        limits
-            .primary
-            .and_then(|window| window.into_window("primary")),
-        limits
-            .secondary
-            .and_then(|window| window.into_window("secondary")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>();
-    if windows.is_empty() {
-        return Err("codex rate limits carried no windows".into());
-    }
-    Ok(AccountUsageMeter {
-        provider: AccountUsageProvider::Codex,
-        budget: None,
-        plan_type: limits
-            .plan_type
-            .map(|plan| plan.trim().to_owned())
-            .filter(|plan| !plan.is_empty()),
-        windows,
-        fetched_at_unix: now_unix,
-        source: CODEX_SOURCE,
-    })
-}
-
-async fn fetch_codex(now_unix: u64) -> Result<AccountUsageMeter, FetchError> {
-    let mut command =
-        tokio::process::Command::from(crate::noninteractive_process::command("codex"));
-    command
-        .arg("app-server")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let mut child = command.spawn().map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            FetchError::Unavailable("codex is not installed".into())
-        } else {
-            FetchError::Failed(format!("codex app-server failed to start: {err}"))
-        }
-    })?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| FetchError::Failed("codex app-server stdin unavailable".into()))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| FetchError::Failed("codex app-server stdout unavailable".into()))?;
-    let mut stdout = tokio::io::BufReader::new(stdout);
-    let result = tokio::time::timeout(
-        CODEX_TIMEOUT,
-        codex_rate_limits_handshake(&mut stdin, &mut stdout),
-    )
-    .await
-    .unwrap_or_else(|_| Err(FetchError::Failed("codex app-server timed out".into())));
-    let _ = child.kill().await;
-    let result = result?;
-    parse_codex_rate_limits(&result, now_unix).map_err(FetchError::Failed)
-}
-
-/// Performs `initialize` -> `initialized` -> `account/rateLimits/read` over
-/// newline-delimited JSON-RPC and returns the read result. Separate from the
-/// process wrapper so the wire handling is testable against crafted streams.
-async fn codex_rate_limits_handshake<W, R>(
-    stdin: &mut W,
-    stdout: &mut R,
-) -> Result<serde_json::Value, FetchError>
-where
-    W: AsyncWrite + Unpin,
-    R: AsyncBufRead + Unpin,
-{
-    async fn send<W: AsyncWrite + Unpin>(
-        stdin: &mut W,
-        message: serde_json::Value,
-    ) -> Result<(), FetchError> {
-        let mut line = message.to_string();
-        line.push('\n');
-        stdin
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|err| FetchError::Failed(format!("codex app-server stdin: {err}")))
-    }
-
-    async fn wait_for<R: AsyncBufRead + Unpin>(
-        stdout: &mut R,
-        id: u64,
-        total_read: &mut usize,
-    ) -> Result<serde_json::Value, FetchError> {
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let read = stdout
-                .read_line(&mut line)
-                .await
-                .map_err(|err| FetchError::Failed(format!("codex app-server stream: {err}")))?;
-            if read == 0 {
-                return Err(FetchError::Failed(
-                    "codex app-server stream ended before response".into(),
-                ));
-            }
-            *total_read = total_read.saturating_add(read);
-            if *total_read > MAX_RESPONSE_BYTES {
-                return Err(FetchError::Failed(
-                    "codex app-server stream exceeded the size limit".into(),
-                ));
-            }
-            let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
-                continue;
-            };
-            if message.get("id").and_then(serde_json::Value::as_u64) != Some(id) {
-                continue;
-            }
-            if message.get("error").is_some() {
-                // Error payloads are never echoed: they can carry account context.
-                return Err(FetchError::Failed(
-                    "codex app-server returned an error".into(),
-                ));
-            }
-            return Ok(message
-                .get("result")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null));
-        }
-    }
-
-    let mut total_read = 0usize;
-    send(
-        stdin,
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "clientInfo": {
-                    "name": "herdr",
-                    "title": "Herdr account usage",
-                    "version": crate::build_info::version(),
-                },
-                "capabilities": {"experimentalApi": true},
-            },
-        }),
-    )
-    .await?;
-    wait_for(stdout, 1, &mut total_read).await?;
-    send(
-        stdin,
-        serde_json::json!({"jsonrpc": "2.0", "method": "initialized"}),
-    )
-    .await?;
-    send(
-        stdin,
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "account/rateLimits/read",
-            "params": {},
-        }),
-    )
-    .await?;
-    wait_for(stdout, 2, &mut total_read).await
-}
-
-// --- Gemini -----------------------------------------------------------------
-
-#[derive(Deserialize)]
-struct AgyUsageOutput {
-    status: Option<String>,
-    command: Option<AgyUsageCommand>,
-}
-
-#[derive(Deserialize)]
-struct AgyUsageCommand {
-    data: Option<AgyUsageData>,
-}
-
-#[derive(Deserialize)]
-struct AgyUsageData {
-    #[serde(default)]
-    groups: Vec<AgyUsageGroup>,
-}
-
-#[derive(Deserialize)]
-struct AgyUsageGroup {
-    name: Option<String>,
-    #[serde(default)]
-    buckets: Vec<AgyUsageBucket>,
-}
-
-/// agy reports what is left, not what is used, and marks a bucket that has
-/// never been touched with a reset time at the Unix epoch.
-#[derive(Deserialize)]
-struct AgyUsageBucket {
-    window: Option<String>,
-    remaining_fraction: Option<f64>,
-    reset_time: Option<String>,
-}
-
-fn agy_window_minutes(window: &str) -> Option<u32> {
-    match window {
-        "5h" => Some(5 * 60),
-        "weekly" => Some(7 * 24 * 60),
-        _ => None,
-    }
-}
-
-pub fn parse_agy_usage(body: &[u8], now_unix: u64) -> Result<AccountUsageMeter, String> {
-    let parsed: AgyUsageOutput =
-        serde_json::from_slice(body).map_err(|err| format!("invalid agy usage output: {err}"))?;
-    match parsed.status.as_deref() {
-        None | Some("SUCCESS") => {}
-        Some(status) => return Err(format!("agy usage reported status {status}")),
-    }
-    let group = parsed
-        .command
-        .and_then(|command| command.data)
-        .into_iter()
-        .flat_map(|data| data.groups)
-        .find(|group| group.name.as_deref().map(str::trim) == Some(GEMINI_GROUP))
-        .ok_or_else(|| format!("agy usage carried no {GEMINI_GROUP} group"))?;
-    let mut windows = group
-        .buckets
-        .into_iter()
-        .filter_map(|bucket| {
-            let kind = bucket.window?.trim().to_owned();
-            let remaining = bucket
-                .remaining_fraction
-                .filter(|value| value.is_finite())?;
-            Some(AccountUsageWindow {
-                window_minutes: agy_window_minutes(&kind),
-                kind,
-                scope_model: None,
-                used_percent: ((1.0 - remaining) * 100.0).clamp(0.0, 100.0),
-                resets_at_unix: bucket
-                    .reset_time
-                    .as_deref()
-                    .and_then(parse_rfc3339_unix)
-                    .filter(|reset| *reset > 0),
-                severity: None,
-                active: None,
-            })
-        })
-        .collect::<Vec<_>>();
-    if windows.is_empty() {
-        return Err(format!("agy usage {GEMINI_GROUP} group carried no windows"));
-    }
-    windows.sort_by_key(|window| window.window_minutes.unwrap_or(u32::MAX));
-    Ok(AccountUsageMeter {
-        provider: AccountUsageProvider::Gemini,
-        plan_type: None,
-        windows,
-        budget: None,
-        fetched_at_unix: now_unix,
-        source: GEMINI_SOURCE,
-    })
-}
-
-/// Classifies a failed `agy usage` run without passing its output on: a
-/// signed-out CLI or one too old to have the command cannot be read here.
-fn agy_usage_exit_error(stderr: &[u8]) -> FetchError {
-    let stderr = String::from_utf8_lossy(stderr).to_ascii_lowercase();
-    if stderr.contains("sign in") {
-        FetchError::Unavailable("agy is signed out".into())
-    } else if stderr.contains("unexpected argument") {
-        FetchError::Unavailable("agy has no usage command".into())
-    } else {
-        FetchError::Failed("agy usage exited with an error".into())
-    }
-}
-
-/// Starts `agy usage --json`, falling back to `~/.local/bin/agy` for servers
-/// started with a minimal `PATH`.
-fn spawn_agy_usage() -> Result<tokio::process::Child, FetchError> {
-    let home_agy =
-        std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".local/bin/agy"));
-    let candidates = std::iter::once(std::ffi::OsString::from("agy"))
-        .chain(home_agy.map(std::path::PathBuf::into_os_string));
-    for program in candidates {
-        let mut command =
-            tokio::process::Command::from(crate::noninteractive_process::command(&program));
-        command
-            .args(["usage", "--json"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        match command.spawn() {
-            Ok(child) => return Ok(child),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(FetchError::Failed(format!("agy failed to start: {err}"))),
-        }
-    }
-    Err(FetchError::Unavailable("agy is not installed".into()))
-}
-
-async fn fetch_gemini(now_unix: u64) -> Result<AccountUsageMeter, FetchError> {
-    use tokio::io::AsyncReadExt;
-
-    let mut child = spawn_agy_usage()?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| FetchError::Failed("agy usage stdout unavailable".into()))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| FetchError::Failed("agy usage stderr unavailable".into()))?;
-    let run = async {
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let mut stdout = stdout.take(MAX_RESPONSE_BYTES as u64 + 1);
-        let mut stderr = stderr.take(64 * 1024);
-        let (read_out, _) =
-            tokio::join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err));
-        read_out.map_err(|_| FetchError::Failed("could not read agy usage output".into()))?;
-        let status = child
-            .wait()
-            .await
-            .map_err(|err| FetchError::Failed(format!("agy usage failed: {err}")))?;
-        Ok::<_, FetchError>((status, out, err))
-    };
-    let (status, stdout, stderr) = tokio::time::timeout(GEMINI_TIMEOUT, run)
-        .await
-        .map_err(|_| FetchError::Failed("agy usage timed out".into()))??;
-    if !status.success() {
-        return Err(agy_usage_exit_error(&stderr));
-    }
-    if stdout.len() > MAX_RESPONSE_BYTES {
-        return Err(FetchError::Failed(
-            "agy usage output exceeded size limit".into(),
-        ));
-    }
-    parse_agy_usage(&stdout, now_unix).map_err(FetchError::Failed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const NOW: u64 = 1_757_800_000;
+    const NOW: u64 = 1_796_556_500;
 
-    const AGY_USAGE: &[u8] = br#"{"conversation_id":"","status":"SUCCESS","response":"Gemini Models\tWeekly Limit Remaining\t75%\t2026-12-08T12:06:38Z\n","duration_seconds":0,"num_turns":0,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0},"command":{"name":"usage","data":{"description":"Within each group, models share a weekly limit and a 5-hour limit.","groups":[{"name":"Gemini Models","description":"Models within this group: Gemini 4 Neon","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.7496500015258789,"reset_time":"2026-12-08T12:06:38Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.9885688424110413,"reset_time":"2026-12-05T16:00:02Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":0.1,"reset_time":"2026-12-08T12:06:38Z"},{"id":"3p-5h","window":"5h","remaining_fraction":0.2,"reset_time":"2026-12-05T16:00:02Z"}]}]}}}"#;
+    const V1_PAYLOAD: &[u8] = br#"{
+        "schema_version": 1,
+        "generated_at_unix": 1796556461,
+        "host": "vega",
+        "meters": [
+            {
+                "provider": "claude",
+                "source": "claude_oauth_usage",
+                "source_host": "pollux",
+                "plan_type": "max",
+                "fetched_at_unix": 1796556400,
+                "stale": false,
+                "status": "ok",
+                "error": null,
+                "windows": [
+                    {
+                        "kind": "weekly_all",
+                        "label": "week",
+                        "used_percent": 62.5,
+                        "remaining_percent": 38,
+                        "resets_at_unix": 1796558400,
+                        "window_minutes": 10080,
+                        "scope_model": null,
+                        "severity": "normal",
+                        "active": true
+                    },
+                    {
+                        "kind": "weekly_scoped",
+                        "label": "fable",
+                        "used_percent": 49.0,
+                        "remaining_percent": 51,
+                        "resets_at_unix": 1796558400,
+                        "window_minutes": 10080,
+                        "scope_model": "Fable",
+                        "severity": "normal",
+                        "active": false
+                    }
+                ],
+                "budget": null
+            },
+            {
+                "provider": "gemini",
+                "source": "antigravity_usage",
+                "source_host": "vega",
+                "plan_type": null,
+                "fetched_at_unix": 1796556410,
+                "stale": false,
+                "status": "ok",
+                "error": null,
+                "windows": [
+                    {
+                        "kind": "5h",
+                        "label": "5h",
+                        "used_percent": 3.0,
+                        "remaining_percent": 97,
+                        "resets_at_unix": 0,
+                        "window_minutes": 300
+                    }
+                ],
+                "budget": null
+            },
+            {
+                "provider": "bedrock",
+                "source": "bedrock_spend_caps",
+                "source_host": "rigel",
+                "plan_type": null,
+                "fetched_at_unix": 1796556420,
+                "stale": false,
+                "status": "ok",
+                "error": null,
+                "windows": [],
+                "budget": {
+                    "data_updated_at_unix": 1796556400,
+                    "keys": [
+                        {
+                            "label": "dj",
+                            "window_days": 1,
+                            "spent_usd": 9.79,
+                            "cap_usd": 300.0,
+                            "denied": false,
+                            "editable": false,
+                            "revert_to_usd": null,
+                            "revert_at_unix": null
+                        },
+                        {
+                            "label": "rob-agents",
+                            "window_days": 1,
+                            "spent_usd": 5.12,
+                            "cap_usd": 300.0,
+                            "denied": false,
+                            "editable": true,
+                            "revert_to_usd": 300.0,
+                            "revert_at_unix": 1796600000
+                        }
+                    ]
+                }
+            }
+        ]
+    }"#;
 
     #[test]
-    fn agy_usage_maps_only_the_gemini_group() {
-        let meter = parse_agy_usage(AGY_USAGE, NOW).unwrap();
-        assert_eq!(meter.provider, AccountUsageProvider::Gemini);
-        assert_eq!(meter.source, GEMINI_SOURCE);
-        assert_eq!(meter.fetched_at_unix, NOW);
-        assert_eq!(meter.plan_type, None);
-        assert_eq!(meter.windows.len(), 2);
-        let five_hour = &meter.windows[0];
-        assert_eq!(five_hour.kind, "5h");
-        assert_eq!(five_hour.window_minutes, Some(300));
-        assert_eq!(five_hour.resets_at_unix, Some(1_796_486_402));
-        assert!((five_hour.used_percent - 1.143_115_758).abs() < 1e-6);
-        assert_eq!(window_label(five_hour), "5h");
-        let weekly = &meter.windows[1];
-        assert_eq!(weekly.kind, "weekly");
-        assert_eq!(weekly.window_minutes, Some(10_080));
-        assert_eq!(weekly.resets_at_unix, Some(1_796_731_598));
-        assert_eq!(remaining_percent(weekly.used_percent), 75);
-        assert_eq!(window_label(weekly), "week");
+    fn parses_memento_mori_v1_meters_in_order() {
+        let meters = parse_usage_api(V1_PAYLOAD, NOW).unwrap();
+        let providers: Vec<&str> = meters.iter().map(|m| m.provider.as_str()).collect();
+        assert_eq!(providers, ["claude", "gemini", "bedrock"]);
+
+        let claude = &meters[0];
+        assert_eq!(claude.plan_type.as_deref(), Some("max"));
+        assert!(!claude.is_stale(NOW));
+        assert_eq!(claude.windows.len(), 2);
+        assert_eq!(window_label(&claude.windows[0]), "week");
+        assert_eq!(window_label(&claude.windows[1]), "fable");
+        assert_eq!(remaining_percent(claude.windows[0].used_percent), 38);
+
+        let gemini = &meters[1];
+        assert_eq!(gemini.windows[0].resets_at_unix, None);
+
+        let bedrock = &meters[2];
+        let budget = bedrock.budget.as_ref().unwrap();
+        assert_eq!(budget.keys.len(), 2);
+        assert_eq!(budget.keys[0].label, "dj");
+        assert_eq!(budget.keys[1].label, "rob-agents");
+        assert!(!bedrock.is_stale(NOW));
     }
 
     #[test]
-    fn agy_usage_keeps_an_untouched_bucket_as_a_real_zero() {
-        let body = br#"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[
-            {"window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"},
-            {"window":"weekly","remaining_fraction":0,"reset_time":"2026-12-08T12:06:38Z"}
-        ]}]}}}"#;
-        let meter = parse_agy_usage(body, NOW).unwrap();
-        assert_eq!(meter.windows[0].used_percent, 0.0);
-        assert_eq!(meter.windows[0].resets_at_unix, None);
-        assert_eq!(meter.windows[1].used_percent, 100.0);
-        assert_eq!(remaining_percent(meter.windows[1].used_percent), 0);
-    }
-
-    #[test]
-    fn agy_usage_drops_buckets_without_a_number() {
-        let body = br#"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[
-            {"window":"5h","reset_time":"2026-12-05T16:00:02Z"},
-            {"window":"weekly","remaining_fraction":0.5}
-        ]}]}}}"#;
-        let meter = parse_agy_usage(body, NOW).unwrap();
-        assert_eq!(meter.windows.len(), 1);
-        assert_eq!(meter.windows[0].kind, "weekly");
-        assert_eq!(meter.windows[0].resets_at_unix, None);
-    }
-
-    #[test]
-    fn agy_usage_without_gemini_numbers_is_an_error() {
-        for body in [
-            &br#"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Claude and GPT models","buckets":[{"window":"5h","remaining_fraction":1}]}]}}}"#[..],
-            br#"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h"}]}]}}}"#,
-            br#"{"status":"ERROR","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":1}]}]}}}"#,
-            br#"{"status":"SUCCESS"}"#,
-            b"Error: Please sign in to view account usage.",
-        ] {
-            assert!(parse_agy_usage(body, NOW).is_err());
-        }
-    }
-
-    #[test]
-    fn agy_usage_exit_errors_never_carry_output() {
-        assert_eq!(
-            agy_usage_exit_error(
-                b"Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.\n"
-            ),
-            FetchError::Unavailable("agy is signed out".into())
-        );
-        assert_eq!(
-            agy_usage_exit_error(b"Error: unexpected argument \"usage\".\n"),
-            FetchError::Unavailable("agy has no usage command".into())
-        );
-        assert_eq!(
-            agy_usage_exit_error(b"secret-looking detail"),
-            FetchError::Failed("agy usage exited with an error".into())
-        );
-    }
-
-    #[test]
-    fn claude_limits_shape_maps_every_window() {
+    fn non_ok_status_marks_meter_stale_and_future_provider_passes_through() {
         let body = br#"{
-            "five_hour": {"utilization": 2, "resets_at": "2026-09-14T00:19:59.711737+00:00"},
-            "seven_day": {"utilization": 1, "resets_at": "2026-09-20T11:59:59.711758+00:00"},
-            "limits": [
-                {"kind": "session", "percent": 2, "severity": "normal", "resets_at": "2026-09-14T00:19:59.711737+00:00", "is_active": true},
-                {"kind": "weekly_all", "percent": 1, "severity": "normal", "resets_at": "2026-09-20T11:59:59.711758+00:00", "is_active": false},
-                {"kind": "weekly_scoped", "percent": 2, "severity": "normal", "resets_at": "2026-09-20T11:59:59.711967+00:00", "is_active": false, "scope": {"model": {"display_name": "Fable"}}}
-            ],
-            "extra_usage": {"is_enabled": false, "monthly_limit": 20000, "used_credits": 0, "decimal_places": 2}
+            "schema_version": 1,
+            "generated_at_unix": 1796556461,
+            "meters": [
+                {
+                    "provider": "claude",
+                    "fetched_at_unix": 1796556460,
+                    "stale": false,
+                    "status": "auth_expired",
+                    "windows": [{"kind": "weekly_all", "used_percent": 50.0, "window_minutes": 10080}]
+                },
+                {
+                    "provider": "google",
+                    "fetched_at_unix": 1796556460,
+                    "stale": false,
+                    "status": "ok",
+                    "windows": [],
+                    "budget": {
+                        "data_updated_at_unix": 1796556460,
+                        "keys": [{"label": "vertex", "window_days": 1, "spent_usd": 12.5, "cap_usd": 100.0}]
+                    }
+                },
+                {
+                    "provider": "empty_unavailable",
+                    "fetched_at_unix": 1796556460,
+                    "stale": true,
+                    "status": "unavailable",
+                    "windows": [],
+                    "budget": null
+                }
+            ]
         }"#;
-        let meter = parse_claude_usage(body, NOW).unwrap();
-        assert_eq!(meter.provider, AccountUsageProvider::Claude);
-        assert_eq!(meter.source, CLAUDE_SOURCE);
-        assert_eq!(meter.fetched_at_unix, NOW);
-        let kinds = meter
-            .windows
-            .iter()
-            .map(|window| window.kind.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(kinds, ["session", "weekly_all", "weekly_scoped"]);
-        assert_eq!(meter.windows[0].window_minutes, Some(300));
-        assert_eq!(meter.windows[0].resets_at_unix, Some(1_789_345_199));
-        assert_eq!(meter.windows[0].active, Some(true));
-        assert_eq!(meter.windows[2].scope_model.as_deref(), Some("Fable"));
-        assert_eq!(meter.windows[2].window_minutes, Some(10_080));
-        assert_eq!(window_label(&meter.windows[0]), "5h");
-        assert_eq!(window_label(&meter.windows[1]), "week");
-        assert_eq!(window_label(&meter.windows[2]), "fable");
+        let meters = parse_usage_api(body, NOW).unwrap();
+        assert_eq!(meters.len(), 2);
+        assert_eq!(meters[0].provider, "claude");
+        assert!(meters[0].is_stale(NOW));
+        assert_eq!(meters[1].provider, "google");
+        assert!(!meters[1].is_stale(NOW));
     }
 
     #[test]
-    fn claude_legacy_shape_uses_top_level_windows() {
-        let body = br#"{"five_hour": {"utilization": 40.5, "resets_at": "2026-09-14T00:19:59Z"}, "seven_day": {"utilization": 12}}"#;
-        let meter = parse_claude_usage(body, NOW).unwrap();
-        assert_eq!(meter.windows.len(), 2);
-        assert_eq!(meter.windows[0].kind, "session");
-        assert_eq!(meter.windows[0].used_percent, 40.5);
-        assert_eq!(meter.windows[1].kind, "weekly_all");
-        assert_eq!(meter.windows[1].resets_at_unix, None);
+    fn rejects_unsupported_schema_version_and_invalid_json() {
+        assert!(parse_usage_api(br#"{"schema_version": 2, "meters": []}"#, NOW).is_err());
+        assert!(parse_usage_api(br#"{"meters": []}"#, NOW).is_err());
+        assert!(parse_usage_api(b"not json", NOW).is_err());
     }
 
     #[test]
-    fn claude_response_without_windows_is_an_error() {
-        assert!(parse_claude_usage(b"{}", NOW).is_err());
-        assert!(parse_claude_usage(b"not json", NOW).is_err());
+    fn api_url_validation_rejects_empty_and_non_http_schemes() {
+        assert!(matches!(
+            validate_api_url(""),
+            Err(FetchError::Unavailable(_))
+        ));
+        assert!(matches!(
+            validate_api_url("file:///etc/passwd"),
+            Err(FetchError::Unavailable(_))
+        ));
+        assert!(matches!(
+            validate_api_url("https://vega.taildef9.ts.net:7485/v1/usage\n"),
+            Ok("https://vega.taildef9.ts.net:7485/v1/usage")
+        ));
+        assert!(matches!(
+            validate_api_url("http://127.0.0.1:7486/v1/usage"),
+            Ok("http://127.0.0.1:7486/v1/usage")
+        ));
     }
 
     #[test]
-    fn codex_rate_limits_tolerate_both_wire_shapes() {
-        let current = serde_json::json!({
-            "rateLimits": {
-                "planType": "pro",
-                "primary": {"usedPercent": 18, "windowDurationMins": 10080, "resetsAt": 1_789_810_366},
-                "secondary": null,
-                "credits": {"hasCredits": false, "unlimited": false, "balance": "0"}
-            }
-        });
-        let meter = parse_codex_rate_limits(&current, NOW).unwrap();
-        assert_eq!(meter.plan_type.as_deref(), Some("pro"));
-        assert_eq!(meter.windows.len(), 1);
-        assert_eq!(meter.windows[0].kind, "primary");
-        assert_eq!(meter.windows[0].window_minutes, Some(10_080));
-        assert_eq!(meter.windows[0].resets_at_unix, Some(1_789_810_366));
-        assert_eq!(window_label(&meter.windows[0]), "week");
+    fn meter_ages_to_stale_after_freshness_window_or_utc_midnight() {
+        let meters = parse_usage_api(V1_PAYLOAD, NOW).unwrap();
+        let claude = &meters[0];
+        assert!(!claude.is_stale(claude.fetched_at_unix + STALE_AFTER.as_secs()));
+        assert!(claude.is_stale(claude.fetched_at_unix + STALE_AFTER.as_secs() + 1));
 
-        let older = serde_json::json!({
-            "rateLimits": {
-                "primary": {"usedPercent": 5.5, "windowMinutes": 300, "resetsAt": "2026-09-14T00:19:59Z"},
-                "secondary": {"usedPercent": 40, "windowMinutes": 10080}
-            }
-        });
-        let meter = parse_codex_rate_limits(&older, NOW).unwrap();
-        assert_eq!(meter.plan_type, None);
-        assert_eq!(meter.windows[0].resets_at_unix, Some(1_789_345_199));
-        assert_eq!(window_label(&meter.windows[0]), "5h");
-        assert_eq!(meter.windows[1].resets_at_unix, None);
+        let bedrock = &meters[2];
+        let next_day =
+            (bedrock.budget.as_ref().unwrap().data_updated_at_unix / 86_400 + 1) * 86_400;
+        assert!(bedrock.is_stale(next_day));
     }
 
     #[test]
-    fn codex_result_without_windows_is_an_error() {
-        assert!(parse_codex_rate_limits(&serde_json::json!({}), NOW).is_err());
-        assert!(parse_codex_rate_limits(&serde_json::json!({"rateLimits": {}}), NOW).is_err());
+    fn http_response_parser_skips_100_continue_and_reads_retry_after() {
+        let raw = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 429 Too Many Requests\r\nRetry-After: 45\r\n\r\n{}";
+        let resp = parse_http_response(raw, OffsetDateTime::UNIX_EPOCH).unwrap();
+        assert_eq!(resp.status, 429);
+        assert_eq!(resp.retry_after, Some(Duration::from_secs(45)));
+        assert_eq!(resp.body, b"{}");
     }
 
     #[test]
-    fn http_response_parsing_skips_continue_blocks_and_reads_retry_after() {
-        let now = OffsetDateTime::from_unix_timestamp(NOW as i64).unwrap();
-        let raw = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/2 429 \r\ncontent-type: application/json\r\nRetry-After: 120\r\n\r\n{\"error\":1}";
-        let response = parse_http_response(raw, now).unwrap();
-        assert_eq!(response.status, 429);
-        assert_eq!(response.retry_after, Some(Duration::from_secs(120)));
-        assert_eq!(response.body, b"{\"error\":1}");
-
-        let raw = b"HTTP/2 200\r\nretry-after: 99999999999\r\n\r\n{}";
-        let response = parse_http_response(raw, now).unwrap();
-        assert_eq!(response.status, 200);
-        assert_eq!(response.retry_after, None);
-
-        assert!(parse_http_response(b"garbage", now).is_err());
-    }
-
-    #[test]
-    fn credentials_json_yields_only_safe_tokens() {
-        assert_eq!(
-            claude_token_from_credentials_json(
-                br#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-abc","refreshToken":"x"}}"#
-            )
-            .as_deref(),
-            Some("sk-ant-oat01-abc")
-        );
-        assert_eq!(
-            claude_token_from_credentials_json(
-                br#"{"claudeAiOauth":{"accessToken":"bad\"quote"}}"#
-            ),
-            None
-        );
-        assert_eq!(claude_token_from_credentials_json(b"{}"), None);
-    }
-
-    #[test]
-    fn backoff_doubles_until_the_cap() {
-        assert_eq!(backoff_delay(0), POLL_INTERVAL);
-        assert_eq!(backoff_delay(1), POLL_INTERVAL * 2);
-        assert_eq!(backoff_delay(3), POLL_INTERVAL * 8);
-        assert_eq!(backoff_delay(9), BACKOFF_MAX);
-    }
-
-    #[test]
-    fn staleness_uses_the_fetch_age_and_rejects_future_readings() {
-        let meter = AccountUsageMeter {
-            budget: None,
-            provider: AccountUsageProvider::Codex,
-            plan_type: None,
-            windows: Vec::new(),
-            fetched_at_unix: NOW,
-            source: CODEX_SOURCE,
-        };
-        assert!(!meter.is_stale(NOW + 60));
-        assert!(!meter.is_stale(NOW + STALE_AFTER.as_secs()));
-        assert!(meter.is_stale(NOW + STALE_AFTER.as_secs() + 1));
-        assert!(meter.is_stale(NOW - 120));
-    }
-
-    #[test]
-    fn countdown_and_remaining_formatting() {
+    fn countdown_uses_largest_unit_only() {
         assert_eq!(format_countdown(30), "1m");
-        assert_eq!(format_countdown(12 * 60), "12m");
-        assert_eq!(format_countdown(2 * 3600 + 5 * 60), "2h");
-        assert_eq!(format_countdown(3 * 86_400 + 4 * 3600), "3d");
-        assert_eq!(remaining_percent(38.4), 62);
-        assert_eq!(remaining_percent(130.0), 0);
-        assert_eq!(remaining_percent(f64::NAN), 0);
-    }
-
-    #[tokio::test]
-    async fn codex_handshake_demuxes_notifications_and_ids() {
-        let (client_side, server_side) = tokio::io::duplex(64 * 1024);
-        let (server_reader, mut server_writer) = tokio::io::split(server_side);
-        let (client_reader, mut client_writer) = tokio::io::split(client_side);
-        let server = tokio::spawn(async move {
-            let mut lines = tokio::io::BufReader::new(server_reader).lines();
-            let first = lines.next_line().await.unwrap().unwrap();
-            assert!(first.contains("\"method\":\"initialize\""));
-            server_writer
-                .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"noise\",\"params\":{}}\nnot json\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"userAgent\":\"codex\"}}\n")
-                .await
-                .unwrap();
-            let second = lines.next_line().await.unwrap().unwrap();
-            assert!(second.contains("\"method\":\"initialized\""));
-            let third = lines.next_line().await.unwrap().unwrap();
-            assert!(third.contains("account/rateLimits/read"));
-            server_writer
-                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"rateLimits\":{\"planType\":\"pro\",\"primary\":{\"usedPercent\":18,\"windowDurationMins\":10080,\"resetsAt\":1789810366}}}}\n")
-                .await
-                .unwrap();
-        });
-        let mut reader = tokio::io::BufReader::new(client_reader);
-        let result = codex_rate_limits_handshake(&mut client_writer, &mut reader)
-            .await
-            .unwrap();
-        server.await.unwrap();
-        let meter = parse_codex_rate_limits(&result, NOW).unwrap();
-        assert_eq!(meter.plan_type.as_deref(), Some("pro"));
-        assert_eq!(meter.windows[0].used_percent, 18.0);
-    }
-
-    #[tokio::test]
-    async fn codex_handshake_redacts_rpc_errors() {
-        let (client_side, server_side) = tokio::io::duplex(8 * 1024);
-        let (server_reader, mut server_writer) = tokio::io::split(server_side);
-        let (client_reader, mut client_writer) = tokio::io::split(client_side);
-        let server = tokio::spawn(async move {
-            let mut lines = tokio::io::BufReader::new(server_reader).lines();
-            let _ = lines.next_line().await.unwrap();
-            server_writer
-                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"message\":\"account secret-ish detail\"}}\n")
-                .await
-                .unwrap();
-        });
-        let mut reader = tokio::io::BufReader::new(client_reader);
-        let error = codex_rate_limits_handshake(&mut client_writer, &mut reader)
-            .await
-            .unwrap_err();
-        server.await.unwrap();
-        assert_eq!(
-            error,
-            FetchError::Failed("codex app-server returned an error".into())
-        );
+        assert_eq!(format_countdown(19 * 60), "19m");
+        assert_eq!(format_countdown(3 * 3600 + 40 * 60), "3h");
+        assert_eq!(format_countdown(6 * 86_400 + 5 * 3600), "6d");
     }
 }

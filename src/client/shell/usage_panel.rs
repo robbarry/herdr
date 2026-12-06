@@ -38,6 +38,8 @@ enum UsageRow<'a> {
         stale: bool,
         /// Show the shared UTC-midnight reset for daily spend caps.
         daily_reset: bool,
+        /// True when this provider only renders spend-cap bars.
+        budget_only: bool,
     },
     Window {
         label: &'a str,
@@ -68,6 +70,7 @@ fn rows(snapshot: &ClientShellSnapshot) -> Vec<UsageRow<'_>> {
                     .budget
                     .as_ref()
                     .is_some_and(|b| b.keys.iter().any(|k| k.window_days == 1)),
+                budget_only: meter.windows.is_empty() && meter.budget.is_some(),
             })
             .chain(
                 meter
@@ -104,8 +107,8 @@ pub(super) fn panel_height(snapshot: &ClientShellSnapshot) -> u16 {
     }
 }
 
-/// Omit the added budget section only when height is constrained. Never
-/// make existing subscription meters vanish just because Bedrock is available.
+/// Omit spend-cap sections only when height is constrained. Never
+/// make subscription meters vanish just because spend caps are available.
 fn fitting_rows(snapshot: &ClientShellSnapshot, available: u16) -> Vec<UsageRow<'_>> {
     let mut result = rows(snapshot);
     let capacity = usize::from(available.saturating_sub(HEADER_ROWS + TOGGLE_ROWS));
@@ -115,7 +118,7 @@ fn fitting_rows(snapshot: &ClientShellSnapshot, available: u16) -> Vec<UsageRow<
                 r,
                 UsageRow::BudgetBar { .. }
                     | UsageRow::Provider {
-                        name: "bedrock",
+                        budget_only: true,
                         ..
                     }
             )
@@ -276,6 +279,7 @@ pub(super) fn render(
                 plan_type,
                 stale,
                 daily_reset,
+                budget_only: _,
             } => {
                 put_text(
                     buffer,
