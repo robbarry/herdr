@@ -584,6 +584,8 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::*;
 
+/// Claude Code stores its login in the macOS Keychain; other platforms only
+/// have the credentials file, which the caller reads first.
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]

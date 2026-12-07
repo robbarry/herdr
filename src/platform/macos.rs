@@ -1206,6 +1206,10 @@ pub fn process_exists(pid: u32) -> bool {
     }
 }
 
+/// Reads the Claude Code login item from the login Keychain. Returns the raw
+/// JSON credentials blob; the caller extracts the access token and never
+/// persists it. Uses the Apple-signed binary by absolute path so a
+/// user-writable `PATH` entry cannot substitute it.
 #[cfg(test)]
 mod tests {
     use super::*;

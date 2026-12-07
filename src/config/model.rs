@@ -46,6 +46,26 @@ impl Default for UpdateConfig {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct AccountUsageConfig {
+    /// Poll Memento Mori's read-only usage API in the background so clients
+    /// can show remaining capacity and spend caps in the sidebar footer.
+    pub enabled: bool,
+    /// HTTP(S) URL for Memento Mori's `GET /v1/usage` endpoint. Empty disables
+    /// polling.
+    pub api_url: String,
+}
+
+impl Default for AccountUsageConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            api_url: crate::account_usage::DEFAULT_API_URL.into(),
+        }
+    }
+}
+
 fn default_update_channel() -> UpdateChannelConfig {
     default_update_channel_for_build(cfg!(windows), crate::build_info::is_preview())
 }
@@ -317,6 +337,7 @@ pub struct Config {
     pub session: SessionConfig,
     pub server: ServerConfig,
     pub update: UpdateConfig,
+    pub account_usage: AccountUsageConfig,
     pub keys: KeysConfig,
     pub ui: UiConfig,
     pub worktrees: WorktreesConfig,

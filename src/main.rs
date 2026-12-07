@@ -11,6 +11,7 @@ const NESTED_HERDR_MESSAGES: [&str; 6] = [
     "recursion detected. base case not found. aborting.",
 ];
 
+mod account_usage;
 mod agent_resume;
 mod agent_view_eval;
 mod api;
@@ -131,6 +132,12 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 
 # Check herdr.dev for remote agent-detection manifest updates in the background.
 # manifest_check = true
+
+[account_usage]
+# Read account usage and spend caps from Memento Mori's read-only HTTP API
+# (`GET /v1/usage`) and show each window in the sidebar footer.
+# enabled = true
+# api_url = "https://vega.taildef9.ts.net:7485/v1/usage"
 
 [keys]
 # Prefix key to enter prefix mode (default: "ctrl+b")

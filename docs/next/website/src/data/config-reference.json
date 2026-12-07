@@ -478,6 +478,24 @@
       ]
     },
     {
+      "id": "account_usage",
+      "title": "Account usage",
+      "keys": [
+        {
+          "key": "account_usage.enabled",
+          "type": "boolean",
+          "default": "true",
+          "description": "Poll Memento Mori's read-only usage API in the background and show each rate-limit window and spend cap in the sidebar usage footer as a bar of the share used with a pace tick and reset countdown."
+        },
+        {
+          "key": "account_usage.api_url",
+          "type": "string",
+          "default": "\"https://vega.taildef9.ts.net:7485/v1/usage\"",
+          "description": "HTTP(S) URL for Memento Mori's read-only GET /v1/usage endpoint (for example http://127.0.0.1:7486/v1/usage on Vega or https://vega.taildef9.ts.net:7485/v1/usage over Tailscale). Empty disables polling."
+        }
+      ]
+    },
+    {
       "id": "keys",
       "title": "Keybindings",
       "keys": [

@@ -47,6 +47,9 @@ impl App {
                 self.handle_api_worktree_read_finished(*result);
                 changes_workspace
             }
+            AppEvent::AccountUsageFetched { generation, result } => {
+                self.handle_account_usage_fetched(generation, result)
+            }
             ev @ AppEvent::TerminalBell { .. } => {
                 self.handle_internal_event(ev);
                 false
@@ -168,6 +171,11 @@ impl App {
         } = ev
         {
             let _ = self.handle_tab_bar_command_finished(generation, segment_index, result);
+            return Vec::new();
+        }
+
+        if let AppEvent::AccountUsageFetched { generation, result } = ev {
+            let _ = self.handle_account_usage_fetched(generation, result);
             return Vec::new();
         }
 
